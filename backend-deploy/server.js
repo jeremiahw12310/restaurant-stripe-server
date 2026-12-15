@@ -1675,6 +1675,96 @@ function setUserComboPreference(userId, preference) {
   userComboPreferences.set(userId, preference);
 }
 
+/**
+ * Build a Set of currently available menu item IDs (and drink topping IDs)
+ * for reward eligibility / redeem validation.
+ * Matches on menu item `id` field (display-name style) and Firestore doc id.
+ * Throws on Firestore read failure so callers can fail-open (GET) or fail-closed (redeem).
+ */
+async function getAvailableMenuItemIdSet(db) {
+  const availableIds = new Set();
+
+  const categoriesSnapshot = await db.collection('menu').get();
+  for (const categoryDoc of categoriesSnapshot.docs) {
+    const itemsSnapshot = await db.collection('menu').doc(categoryDoc.id).collection('items').get();
+    for (const itemDoc of itemsSnapshot.docs) {
+      const itemData = itemDoc.data() || {};
+      if (itemData.isAvailable === false) continue;
+      if (itemData.id) availableIds.add(String(itemData.id));
+      availableIds.add(itemDoc.id);
+    }
+  }
+
+  // Drink toppings may be selected as selectedToppingId on drink rewards
+  try {
+    const toppingsSnapshot = await db.collection('drinkToppings').get();
+    for (const toppingDoc of toppingsSnapshot.docs) {
+      const toppingData = toppingDoc.data() || {};
+      if (toppingData.isAvailable === false) continue;
+      if (toppingData.id) availableIds.add(String(toppingData.id));
+      availableIds.add(toppingDoc.id);
+    }
+  } catch (toppingErr) {
+    logger.warn('⚠️ Failed to load drinkToppings for availability set:', toppingErr.message || toppingErr);
+  }
+
+  return availableIds;
+}
+
+/**
+ * Filter reward-tier eligibleItems to IDs that still exist and are available on the live menu.
+ * On menu-scan failure, returns the original list (fail open) so reward UI does not go empty.
+ */
+async function filterEligibleItemsAgainstLiveMenu(db, eligibleItems) {
+  const items = Array.isArray(eligibleItems) ? eligibleItems : [];
+  if (items.length === 0) return items;
+
+  try {
+    const availableIds = await getAvailableMenuItemIdSet(db);
+    const filtered = items.filter((item) => item && item.itemId && availableIds.has(String(item.itemId)));
+    if (filtered.length !== items.length) {
+      logger.info(`🎁 Filtered reward eligible items: ${items.length} → ${filtered.length} (removed deleted/unavailable)`);
+    }
+    return filtered;
+  } catch (error) {
+    logger.error('⚠️ Menu scan failed while filtering reward eligible items; returning unfiltered tier:', error);
+    return items;
+  }
+}
+
+/**
+ * Validate optional selected item / topping / drink IDs against the live menu.
+ * Returns null if OK, or an error message string if any ID is definitively unavailable/missing.
+ * If menu scan fails, returns null (do not block redeem on transient menu read errors).
+ */
+async function validateSelectedRewardItemsAgainstLiveMenu(db, {
+  selectedItemId,
+  selectedItemId2,
+  selectedDrinkItemId,
+  selectedToppingId
+} = {}) {
+  const idsToCheck = [selectedItemId, selectedItemId2, selectedDrinkItemId, selectedToppingId]
+    .filter((id) => typeof id === 'string' && id.trim().length > 0)
+    .map((id) => id.trim());
+
+  if (idsToCheck.length === 0) return null;
+
+  let availableIds;
+  try {
+    availableIds = await getAvailableMenuItemIdSet(db);
+  } catch (error) {
+    logger.error('⚠️ Menu scan failed during reward item validation; skipping check:', error);
+    return null;
+  }
+
+  for (const id of idsToCheck) {
+    if (!availableIds.has(id)) {
+      return 'One or more selected items are no longer available on the menu. Please choose a different item.';
+    }
+  }
+  return null;
+}
+
 // Health check endpoint (basic - fast response)
 app.get('/', async (req, res) => {
   const redisHealth = await checkRedisHealth();
@@ -5934,13 +6024,15 @@ IMPORTANT:
       
       const tierDoc = snapshot.docs[0];
       const tierData = tierDoc.data();
+      const rawItems = tierData.eligibleItems || [];
+      const eligibleItems = await filterEligibleItemsAgainstLiveMenu(db, rawItems);
       
-      logger.info(`✅ Found ${(tierData.eligibleItems || []).length} eligible items for tier`);
+      logger.info(`✅ Found ${rawItems.length} stored eligible items for tier (${eligibleItems.length} after live-menu filter)`);
       
       res.json({
         pointsRequired: tierData.pointsRequired,
         tierName: tierData.tierName || null,
-        eligibleItems: tierData.eligibleItems || []
+        eligibleItems
       });
       
     } catch (error) {
@@ -5976,13 +6068,15 @@ IMPORTANT:
       }
       
       const tierData = tierDoc.data();
-      logger.info(`✅ Found ${(tierData.eligibleItems || []).length} eligible items for tier`);
+      const rawItems = tierData.eligibleItems || [];
+      const eligibleItems = await filterEligibleItemsAgainstLiveMenu(db, rawItems);
+      logger.info(`✅ Found ${rawItems.length} stored eligible items for tier (${eligibleItems.length} after live-menu filter)`);
       
       res.json({
         tierId,
         pointsRequired: tierData.pointsRequired || null,
         tierName: tierData.tierName || null,
-        eligibleItems: tierData.eligibleItems || []
+        eligibleItems
       });
       
     } catch (error) {
@@ -6041,6 +6135,17 @@ IMPORTANT:
       }
       
       const db = admin.firestore();
+
+      const unavailableMessage = await validateSelectedRewardItemsAgainstLiveMenu(db, {
+        selectedItemId,
+        selectedItemId2,
+        selectedDrinkItemId,
+        selectedToppingId
+      });
+      if (unavailableMessage) {
+        logger.info(`❌ Reward redemption blocked: selected item(s) unavailable for user ${userId}`);
+        return res.status(400).json({ error: unavailableMessage });
+      }
       
       const redemptionResult = await db.runTransaction(async (transaction) => {
         const userRef = db.collection('users').doc(userId);
@@ -10177,6 +10282,17 @@ IMPORTANT:
 
       const db = admin.firestore();
 
+      const unavailableMessage = await validateSelectedRewardItemsAgainstLiveMenu(db, {
+        selectedItemId,
+        selectedItemId2,
+        selectedDrinkItemId,
+        selectedToppingId
+      });
+      if (unavailableMessage) {
+        logger.info(`❌ Gift claim blocked: selected item(s) unavailable for user ${uid}`);
+        return res.status(400).json({ error: unavailableMessage });
+      }
+
       // Verify gift exists and is available
       const giftDoc = await db.collection('giftedRewards').doc(giftedRewardId).get();
       if (!giftDoc.exists) {
@@ -10622,6 +10738,54 @@ IMPORTANT:
     } catch (error) {
       logger.error('❌ Error removing item from reward tier:', error);
       res.status(500).json({ error: 'Failed to remove item from reward tier' });
+    }
+  });
+
+  // Purge an item from all reward tiers (cascade after menu item delete)
+  app.post('/admin/reward-tiers/purge-item', async (req, res) => {
+    try {
+      const adminContext = await requireAdmin(req, res);
+      if (!adminContext) return;
+
+      const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim() : '';
+      if (!itemId) {
+        return res.status(400).json({ error: 'itemId is required' });
+      }
+
+      const db = admin.firestore();
+      const tiersSnapshot = await db.collection('rewardTierItems').get();
+
+      let tiersUpdated = 0;
+      let entriesRemoved = 0;
+
+      for (const tierDoc of tiersSnapshot.docs) {
+        const tierData = tierDoc.data() || {};
+        const existingItems = Array.isArray(tierData.eligibleItems) ? tierData.eligibleItems : [];
+        const itemsToRemove = existingItems.filter((item) => item && item.itemId === itemId);
+        if (itemsToRemove.length === 0) continue;
+
+        const remainingItems = existingItems.filter((item) => !(item && item.itemId === itemId));
+        await tierDoc.ref.update({
+          eligibleItems: remainingItems,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          updatedBy: adminContext.uid
+        });
+        tiersUpdated += 1;
+        entriesRemoved += itemsToRemove.length;
+      }
+
+      logger.info(`🗑️ Purged item ${itemId} from ${tiersUpdated} reward tier(s) (${entriesRemoved} entries)`);
+
+      res.json({
+        success: true,
+        itemId,
+        tiersUpdated,
+        entriesRemoved,
+        message: 'Item purged from reward tiers'
+      });
+    } catch (error) {
+      logger.error('❌ Error purging item from reward tiers:', error);
+      res.status(500).json({ error: 'Failed to purge item from reward tiers' });
     }
   });
 
