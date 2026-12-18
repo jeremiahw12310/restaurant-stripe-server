@@ -2849,6 +2849,426 @@ if (!process.env.OPENAI_API_KEY) {
     await applyReceiptScanLockout(userId, db);
   }
 
+  // ---------------------------------------------------------------------------
+  // Receipt Scanner Logs
+  //
+  // One document per scan attempt in `receiptScanLogs`, shown on the admin
+  // "Receipt Scanner Logs" screen. This is separate from `receiptScanAttempts`,
+  // which drives lockouts, is purged after 7 days and is deleted with the account.
+  //
+  // Nothing in this section may change or delay what /submit-receipt sends the
+  // customer: every write happens after the response and swallows its own errors.
+  // ---------------------------------------------------------------------------
+  const RECEIPT_SCAN_LOGS_COLLECTION = 'receiptScanLogs';
+  const RECEIPT_SCAN_LOG_RETENTION_DAYS = 90;
+  const RECEIPT_SCAN_LOG_PHOTO_HOURS = 48;
+  const RECEIPT_SCAN_LOG_BUCKET = 'dumplinghouseapp.firebasestorage.app';
+  const RECEIPT_SCAN_LOG_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+
+  const RECEIPT_SCAN_REASON_GROUP_LABELS = {
+    receipt_problem: 'Receipt problem',
+    could_not_read: "Couldn't read",
+    limit: 'Limit',
+    technical: 'Technical'
+  };
+
+  // Admin-facing label and group for every reason an attempt was not accepted.
+  // Labels are sent to the app with each entry, so a new reason needs no app update.
+  const RECEIPT_SCAN_REASONS = {
+    NOT_DUMPLING_HOUSE: { label: 'Not a Dumpling House receipt', group: 'receipt_problem' },
+    LOOKS_ALTERED: { label: 'Looks altered or not an original', group: 'receipt_problem' },
+    DUPLICATE_RECEIPT: { label: 'Already scanned', group: 'receipt_problem' },
+    EXPIRED_48H: { label: 'Older than 48 hours', group: 'receipt_problem' },
+    FUTURE_DATE: { label: 'Dated in the future', group: 'receipt_problem' },
+
+    TOO_BLURRY: { label: 'Too blurry or faded', group: 'could_not_read' },
+    RECEIPT_CUT_OFF: { label: 'Receipt likely cut off', group: 'could_not_read' },
+    TOTAL_SECTION_NOT_VISIBLE: { label: 'Totals not visible', group: 'could_not_read' },
+    TOTAL_INCONSISTENT: { label: "Totals don't add up", group: 'could_not_read' },
+    TOTAL_INVALID: { label: 'Total not valid', group: 'could_not_read' },
+    DOUBLE_PARSE_MISMATCH: { label: 'Two reads disagreed', group: 'could_not_read' },
+    MISSING_FIELDS: { label: 'Missing order details', group: 'could_not_read' },
+    KEY_FIELDS_INVALID: { label: 'Key details covered or unclear', group: 'could_not_read' },
+    ORDER_NUMBER_SOURCE_INVALID: { label: 'Order number not found', group: 'could_not_read' },
+    ORDER_NUMBER_INVALID: { label: 'Order number not valid', group: 'could_not_read' },
+    DATE_FORMAT_INVALID: { label: 'Date not readable', group: 'could_not_read' },
+    TIME_FORMAT_INVALID: { label: 'Time not readable', group: 'could_not_read' },
+    AI_JSON_EXTRACT_FAILED: { label: 'No readable receipt found', group: 'could_not_read' },
+    AI_VALIDATION_FAILED: { label: 'Rejected by the receipt check', group: 'could_not_read' },
+
+    DAILY_RECEIPT_LIMIT_REACHED: { label: 'Daily points limit reached', group: 'limit' },
+    RATE_LIMITED: { label: 'Locked out after failed scans', group: 'limit' },
+    RECEIPT_RATE_LIMITED: { label: 'Scanning too quickly', group: 'limit' },
+
+    NO_IMAGE: { label: 'No photo received', group: 'technical' },
+    USER_NOT_FOUND: { label: 'Account not found', group: 'technical' },
+    SERVER_ERROR: { label: 'Server error', group: 'technical' },
+    PHONE_NO_CONNECTION: { label: 'No connection', group: 'technical' },
+    PHONE_TIMED_OUT: { label: 'Timed out', group: 'technical' },
+    PHONE_UPLOAD_FAILED: { label: 'Upload failed', group: 'technical' }
+  };
+
+  // What the phone may report, and the reason it is filed under.
+  const PHONE_SCAN_REPORT_REASONS = {
+    no_connection: 'PHONE_NO_CONNECTION',
+    timed_out: 'PHONE_TIMED_OUT',
+    upload_failed: 'PHONE_UPLOAD_FAILED'
+  };
+
+  function receiptScanReasonInfo(reasonKey) {
+    if (typeof reasonKey !== 'string' || !reasonKey) return { label: 'Not accepted', group: 'technical' };
+    if (Object.prototype.hasOwnProperty.call(RECEIPT_SCAN_REASONS, reasonKey)) return RECEIPT_SCAN_REASONS[reasonKey];
+    // A reason this table does not know yet: show its code in readable form.
+    const words = reasonKey.toLowerCase().replace(/_/g, ' ').trim();
+    return { label: words ? words.charAt(0).toUpperCase() + words.slice(1) : 'Not accepted', group: 'technical' };
+  }
+
+  // The AI check answers with a free-text message. This sorts it the same way the app
+  // does when it picks the screen the customer sees (restaurant first, then tampering).
+  function classifyAiRejectionMessage(message) {
+    const text = String(message || '').toLowerCase();
+    if (text.includes('dumpling') && /invalid|must be|not from|not a |wrong/.test(text)) return 'NOT_DUMPLING_HOUSE';
+    if (/tamper|altered|modified|manipulat|photoshop|edited|photo of a|screen|scribbl|crossed out|written over|white-?out/.test(text)) return 'LOOKS_ALTERED';
+    if (text.includes('order number')) return 'ORDER_NUMBER_SOURCE_INVALID';
+    if (/faded|unclear|blurr|image quality|clearer photo|hard to read/.test(text)) return 'TOO_BLURRY';
+    return 'AI_VALIDATION_FAILED';
+  }
+
+  // Turns the response the customer received into a log outcome.
+  function classifyReceiptScanResult({ httpStatus, body, notes, topOfReceiptRead }) {
+    const safeBody = body && typeof body === 'object' ? body : {};
+    if (httpStatus >= 200 && httpStatus < 300 && safeBody.success === true) {
+      return { status: 'accepted', reasonKey: null, reasonGroup: null, errorCode: null, customerMessage: null };
+    }
+
+    const errorCode = typeof safeBody.errorCode === 'string' && /^[A-Z0-9_]{1,60}$/.test(safeBody.errorCode)
+      ? safeBody.errorCode
+      : null;
+    const customerMessage = typeof safeBody.error === 'string' ? safeBody.error.slice(0, 500) : null;
+
+    let reasonKey;
+    if (errorCode === 'AI_VALIDATION_FAILED') {
+      reasonKey = classifyAiRejectionMessage(customerMessage);
+    } else if (errorCode === 'KEY_FIELDS_INVALID' && notes && notes.tampered === true) {
+      reasonKey = 'LOOKS_ALTERED';
+    } else if (!errorCode || httpStatus >= 500) {
+      reasonKey = 'SERVER_ERROR';
+    } else {
+      reasonKey = errorCode;
+    }
+    // The customer is asked to rescan when the phone never read the top of the receipt either.
+    if (reasonKey === 'NOT_DUMPLING_HOUSE' && topOfReceiptRead === false) reasonKey = 'RECEIPT_CUT_OFF';
+
+    return {
+      status: 'not_accepted',
+      reasonKey,
+      reasonGroup: receiptScanReasonInfo(reasonKey).group,
+      errorCode,
+      customerMessage
+    };
+  }
+
+  function parseScanAttemptId(raw) {
+    if (typeof raw !== 'string') return null;
+    const value = raw.trim();
+    return /^[A-Za-z0-9-]{16,64}$/.test(value) ? value : null;
+  }
+
+  function parseScannerVersion(raw) {
+    const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    return value === 'v2' || value === 'original' ? value : 'unknown';
+  }
+
+  function parseAppVersion(raw) {
+    if (typeof raw !== 'string') return null;
+    const value = raw.trim();
+    return /^[0-9A-Za-z.()\- ]{1,24}$/.test(value) ? value : null;
+  }
+
+  function parseTopOfReceiptRead(raw) {
+    if (raw === true || raw === 'true') return true;
+    if (raw === false || raw === 'false') return false;
+    return null;
+  }
+
+  // Adds detail to the current attempt's log entry. Safe to call on any response.
+  function noteScanLog(res, fields) {
+    const state = res && res.locals ? res.locals.scanLog : null;
+    if (state) Object.assign(state.notes, fields);
+  }
+
+  function pickParsedReceiptFields(data) {
+    if (!data || typeof data !== 'object') return null;
+    const text = (v, max) => (v === null || v === undefined || v === '' ? null : String(v).slice(0, max));
+    const total = typeof data.orderTotal === 'number' ? data.orderTotal : parseFloat(data.orderTotal);
+    const parsed = {
+      orderNumber: text(data.orderNumber, 20),
+      orderDate: text(data.orderDate, 12),
+      orderTime: text(data.orderTime, 12),
+      orderTotal: Number.isFinite(total) ? total : null
+    };
+    return Object.values(parsed).some((v) => v !== null) ? parsed : null;
+  }
+
+  function describeScanReadMismatch(a, b) {
+    const fields = [
+      ['orderNumber', 'order number'], ['orderTotal', 'order total'], ['orderDate', 'date'], ['orderTime', 'time'],
+      ['subtotalAmount', 'subtotal'], ['taxAmount', 'tax'], ['totalAmount', 'total'], ['tipAmount', 'tip'], ['feeAmount', 'fee'],
+      ['subtotalLineVisible', 'whether the subtotal line is visible'], ['taxLineVisible', 'whether the tax line is visible'],
+      ['totalLineVisible', 'whether the total line is visible'], ['tipLineVisible', 'whether the tip line is visible'],
+      ['feeLineVisible', 'whether the fee line is visible']
+    ];
+    const differing = fields.filter(([key]) => a[key] !== b[key]).map(([, label]) => label);
+    return differing.length ? `The two reads disagreed on: ${differing.join(', ')}` : null;
+  }
+
+  function describeMissingTotals(data) {
+    const missing = [];
+    if (data.subtotalLineVisible !== true || data.subtotalAmount === null || data.subtotalAmount === undefined) missing.push('subtotal');
+    if (data.taxLineVisible !== true || data.taxAmount === null || data.taxAmount === undefined) missing.push('tax');
+    if (data.totalLineVisible !== true || data.totalAmount === null || data.totalAmount === undefined) missing.push('total');
+    return missing.length ? `Not visible: ${missing.join(', ')}` : null;
+  }
+
+  function describeTotals({ subtotal, tax, tipAmount, feeAmount, totalAmt, orderTotalAmt }) {
+    const money = (n) => (typeof n === 'number' && Number.isFinite(n) ? `$${n.toFixed(2)}` : 'not read');
+    const parts = [`Subtotal ${money(subtotal)}`, `tax ${money(tax)}`];
+    if (tipAmount !== null && tipAmount !== undefined) parts.push(`tip ${money(tipAmount)}`);
+    if (feeAmount !== null && feeAmount !== undefined) parts.push(`fee ${money(feeAmount)}`);
+    parts.push(`total ${money(totalAmt)}`, `amount paid ${money(orderTotalAmt)}`);
+    return parts.join(', ');
+  }
+
+  function describeKeyFieldProblem(data) {
+    const unclear = [];
+    if (data.totalVisibleAndClear === false) unclear.push('total');
+    if (data.orderNumberVisibleAndClear === false) unclear.push('order number');
+    if (data.dateVisibleAndClear === false) unclear.push('date');
+    if (data.timeVisibleAndClear === false) unclear.push('time');
+    const parts = [];
+    if (typeof data.tamperingReason === 'string' && data.tamperingReason.trim()) parts.push(data.tamperingReason.trim());
+    if (unclear.length) parts.push(`Not clear: ${unclear.join(', ')}`);
+    return parts.length ? parts.join('. ').slice(0, 500) : null;
+  }
+
+  // A burst of "scanning too quickly" responses is logged once a minute per customer,
+  // so hammering the endpoint cannot flood the log.
+  const rateLimitedScanLoggedAt = new Map();
+  function shouldLogRateLimitedScan(userId) {
+    if (!userId) return false;
+    const now = Date.now();
+    const last = rateLimitedScanLoggedAt.get(userId);
+    if (last && now - last < 60_000) return false;
+    if (rateLimitedScanLoggedAt.size >= 5000) rateLimitedScanLoggedAt.clear();
+    rateLimitedScanLoggedAt.set(userId, now);
+    return true;
+  }
+
+  // Picks the log document for this attempt, once. The phone's attempt ID is used as the
+  // document ID so a phone report and the server's record of the same attempt meet on one
+  // document. An ID already used by anything else falls back to a fresh document.
+  function resolveReceiptScanLogRef(db, state) {
+    if (!state.refPromise) {
+      state.refPromise = (async () => {
+        const collection = db.collection(RECEIPT_SCAN_LOGS_COLLECTION);
+        if (!state.attemptId) return collection.doc();
+        const ref = collection.doc(state.attemptId);
+        const snap = await ref.get();
+        if (!snap.exists) return ref;
+        const existing = snap.data() || {};
+        const isOwnPhoneReport = existing.source === 'phone' && existing.userId === state.userId;
+        return isOwnPhoneReport ? ref : collection.doc();
+      })();
+    }
+    return state.refPromise;
+  }
+
+  async function writeReceiptScanLog(state, httpStatus) {
+    if (state.written) return;
+    state.written = true;
+    try {
+      const outcome = classifyReceiptScanResult({
+        httpStatus,
+        body: state.body,
+        notes: state.notes,
+        topOfReceiptRead: state.topOfReceiptRead
+      });
+      if (outcome.reasonKey === 'RECEIPT_RATE_LIMITED' && !shouldLogRateLimitedScan(state.userId)) return;
+
+      const db = admin.firestore();
+      const ref = await resolveReceiptScanLogRef(db, state);
+      const body = state.body && typeof state.body === 'object' ? state.body : {};
+      const accepted = outcome.status === 'accepted';
+      const receipt = accepted && body.receipt && typeof body.receipt === 'object' ? body.receipt : null;
+
+      // Merged, so a phone report or photo already on this document is kept.
+      await ref.set({
+        createdAt: admin.firestore.Timestamp.fromMillis(state.startedAt),
+        source: 'server',
+        status: outcome.status,
+        reasonKey: outcome.reasonKey,
+        reasonGroup: outcome.reasonGroup,
+        errorCode: outcome.errorCode,
+        customerMessage: outcome.customerMessage,
+        detail: typeof state.notes.detail === 'string' ? state.notes.detail.slice(0, 500) : null,
+        parsed: pickParsedReceiptFields(receipt) || state.notes.parsed || null,
+        pointsAwarded: accepted && typeof body.pointsAwarded === 'number' ? body.pointsAwarded : null,
+        receiptId: receipt && typeof receipt.receiptId === 'string' ? receipt.receiptId : null,
+        userId: state.userId,
+        userDeleted: false,
+        scannerVersion: state.scannerVersion,
+        appVersion: state.appVersion,
+        topOfReceiptRead: state.topOfReceiptRead,
+        httpStatus,
+        durationMs: Date.now() - state.startedAt
+      }, { merge: true });
+
+      cleanUpReceiptScanLogs(db);
+    } catch (err) {
+      logger.error('❌ Failed to write receipt scan log (non-blocking):', err);
+    }
+  }
+
+  // Sits in front of the /submit-receipt rate limiter and handler. It only watches:
+  // it remembers what the customer was sent and writes the log entry afterwards.
+  function scanLogMiddleware(req, res, next) {
+    try {
+      const state = {
+        userId: req.auth && req.auth.uid ? req.auth.uid : null,
+        startedAt: Date.now(),
+        attemptId: parseScanAttemptId(req.headers['x-scan-attempt-id']),
+        scannerVersion: parseScannerVersion(req.headers['x-scanner-version']),
+        appVersion: parseAppVersion(req.headers['x-app-version']),
+        topOfReceiptRead: parseTopOfReceiptRead(req.headers['x-receipt-top-read']),
+        notes: {},
+        body: null,
+        written: false,
+        refPromise: null
+      };
+      res.locals.scanLog = state;
+
+      const sendJson = res.json;
+      res.json = function scanLogJson(body) {
+        if (state.body === null) state.body = body;
+        const result = sendJson.call(this, body);
+        // Also covers a customer who stopped waiting: the response is still recorded.
+        setImmediate(() => { writeReceiptScanLog(state, res.statusCode); });
+        return result;
+      };
+      res.on('finish', () => { writeReceiptScanLog(state, res.statusCode); });
+    } catch (err) {
+      logger.error('❌ Failed to start receipt scan log (non-blocking):', err);
+    }
+    return next();
+  }
+
+  // Keeps the photo of an attempt that was read by the AI but not accepted, for 48 hours.
+  // Only the local file read is awaited (the caller deletes the temp file next); the upload
+  // runs on its own so the customer's response is never held up.
+  async function keepRejectedScanPhoto(res, imagePath) {
+    try {
+      const state = res && res.locals ? res.locals.scanLog : null;
+      if (!state || !imagePath || state.notes.reachedAi !== true) return;
+      if (state.body && typeof state.body === 'object' && state.body.success === true) return;
+
+      const imageBuffer = await fsPromises.readFile(imagePath);
+      (async () => {
+        const db = admin.firestore();
+        const ref = await resolveReceiptScanLogRef(db, state);
+        const storagePath = `receipt_images/attempts/${ref.id}.jpg`;
+        await admin.storage().bucket(RECEIPT_SCAN_LOG_BUCKET).file(storagePath).save(imageBuffer, { contentType: 'image/jpeg' });
+        await ref.set({
+          createdAt: admin.firestore.Timestamp.fromMillis(state.startedAt),
+          userId: state.userId,
+          imageStoragePath: storagePath,
+          imageExpiresAt: admin.firestore.Timestamp.fromMillis(Date.now() + RECEIPT_SCAN_LOG_PHOTO_HOURS * 60 * 60 * 1000)
+        }, { merge: true });
+      })().catch((err) => {
+        logger.error('❌ Failed to keep rejected receipt photo (non-blocking):', err);
+      });
+    } catch (err) {
+      logger.error('❌ Failed to read rejected receipt photo (non-blocking):', err);
+    }
+  }
+
+  async function deleteReceiptScanLogPhoto(storagePath) {
+    if (typeof storagePath !== 'string' || !storagePath.startsWith('receipt_images/attempts/')) return;
+    try {
+      await admin.storage().bucket(RECEIPT_SCAN_LOG_BUCKET).file(storagePath).delete();
+    } catch (err) {
+      if (err && err.code === 404) return; // already removed
+      logger.warn('⚠️ Could not delete receipt scan log photo:', err.message || err);
+    }
+  }
+
+  // Housekeeping, at most once an hour: drop entries past the retention period and remove
+  // rejected photos past 48 hours (the bucket's lifecycle rule is the backstop for photos).
+  let receiptScanLogCleanupAt = 0;
+  function cleanUpReceiptScanLogs(db) {
+    const now = Date.now();
+    if (now - receiptScanLogCleanupAt < RECEIPT_SCAN_LOG_CLEANUP_INTERVAL_MS) return;
+    receiptScanLogCleanupAt = now;
+
+    (async () => {
+      const collection = db.collection(RECEIPT_SCAN_LOGS_COLLECTION);
+
+      const retentionCutoff = admin.firestore.Timestamp.fromMillis(now - RECEIPT_SCAN_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+      const oldSnap = await collection.where('createdAt', '<', retentionCutoff).limit(300).get();
+      if (!oldSnap.empty) {
+        const batch = db.batch();
+        oldSnap.docs.forEach((doc) => batch.delete(doc.ref));
+        await batch.commit();
+        logger.info(`🧹 Removed ${oldSnap.size} receipt scan log entries older than ${RECEIPT_SCAN_LOG_RETENTION_DAYS} days`);
+      }
+
+      const expiredSnap = await collection.where('imageExpiresAt', '<', admin.firestore.Timestamp.fromMillis(now)).limit(100).get();
+      for (const doc of expiredSnap.docs) {
+        await deleteReceiptScanLogPhoto(doc.get('imageStoragePath'));
+        await doc.ref.update({
+          imageStoragePath: admin.firestore.FieldValue.delete(),
+          imageExpiresAt: admin.firestore.FieldValue.delete(),
+          photoRemoved: 'expired'
+        });
+      }
+    })().catch((err) => {
+      logger.error('❌ Receipt scan log cleanup failed (non-blocking):', err);
+    });
+  }
+
+  // Account deletion: the attempts stay, the person is removed from them.
+  // Returns how many entries were changed.
+  async function anonymizeReceiptScanLogs(db, docs) {
+    let changed = 0;
+    let batch = db.batch();
+    let batchCount = 0;
+    for (const doc of docs) {
+      const update = { userId: null, userDeleted: true };
+      const storagePath = doc.get('imageStoragePath');
+      if (storagePath) {
+        await deleteReceiptScanLogPhoto(storagePath);
+        update.imageStoragePath = admin.firestore.FieldValue.delete();
+        update.imageExpiresAt = admin.firestore.FieldValue.delete();
+        update.photoRemoved = 'account_deleted';
+      }
+      batch.update(doc.ref, update);
+      batchCount++;
+      changed++;
+      if (batchCount >= 400) {
+        await batch.commit();
+        batch = db.batch();
+        batchCount = 0;
+      }
+    }
+    if (batchCount > 0) await batch.commit();
+    return changed;
+  }
+
+  async function anonymizeReceiptScanLogsForUser(db, uid) {
+    if (!uid) return 0;
+    const snap = await db.collection(RECEIPT_SCAN_LOGS_COLLECTION).where('userId', '==', uid).get();
+    return anonymizeReceiptScanLogs(db, snap.docs);
+  }
+
   app.post('/analyze-receipt', requireFirebaseAuth, receiptAnalyzePerUserLimiter, receiptAnalyzePerIpLimiter, upload.single('image'), async (req, res) => {
     try {
       logger.info('📥 Received receipt analysis request');
@@ -3378,7 +3798,7 @@ If a field is missing, use null.`;
   // Receipt submit endpoint (server-authoritative points awarding)
   // This endpoint validates the receipt and awards points atomically on the server.
   // It does NOT rely on the client to update points, improving integrity.
-  app.post('/submit-receipt', requireFirebaseAuth, submitReceiptLimiter, upload.single('image'), async (req, res) => {
+  app.post('/submit-receipt', requireFirebaseAuth, scanLogMiddleware, submitReceiptLimiter, upload.single('image'), async (req, res) => {
     try {
       logger.info('📥 Received receipt SUBMISSION request');
 
@@ -3521,6 +3941,7 @@ Respond ONLY as a JSON object with this exact shape:
 or {"error": "error message"}.
 If a field is missing, use null.`;
 
+      noteScanLog(res, { reachedAi: true });
       logger.info('🤖 Sending request to OpenAI for FIRST validation (submit-receipt)...');
       const response1 = await openaiWithTimeout(openai, {
         model: "gpt-4o-mini",
@@ -3612,6 +4033,7 @@ If a field is missing, use null.`;
       });
       const norm1 = normalizeParsedReceipt(data1);
       const norm2 = normalizeParsedReceipt(data2);
+      noteScanLog(res, { parsed: pickParsedReceiptFields(norm1) });
 
       const responsesMatch =
         norm1.orderNumber === norm2.orderNumber &&
@@ -3656,6 +4078,7 @@ If a field is missing, use null.`;
           feeLineVisible1: norm1.feeLineVisible,
           feeLineVisible2: norm2.feeLineVisible
         });
+        noteScanLog(res, { detail: describeScanReadMismatch(norm1, norm2) });
         await logFailureAndCheckLockout(uid, "DOUBLE_PARSE_MISMATCH", db, ipAddress);
         return sendError(
           res,
@@ -3696,6 +4119,7 @@ If a field is missing, use null.`;
           tipLineVisible: data.tipLineVisible,
           feeLineVisible: data.feeLineVisible
         });
+        noteScanLog(res, { detail: describeMissingTotals(data) });
         await logFailureAndCheckLockout(uid, "TOTAL_SECTION_NOT_VISIBLE", db, ipAddress);
         return sendError(res, 400, "TOTAL_SECTION_NOT_VISIBLE", "Make sure all receipt text is visible and try again.");
       }
@@ -3776,6 +4200,7 @@ If a field is missing, use null.`;
           baseTotalMatches, tipTotalMatches, feeTotalMatches, tipAndFeeTotalMatches,
           totalMatchesOrderTotal, totalWithTipMatchesOrderTotal, totalWithFeeMatchesOrderTotal, totalWithTipAndFeeMatchesOrderTotal
         });
+        noteScanLog(res, { detail: describeTotals({ subtotal, tax, tipAmount, feeAmount, totalAmt, orderTotalAmt }) });
         await logFailureAndCheckLockout(uid, "TOTAL_INCONSISTENT", db, ipAddress);
         return sendError(res, 400, "TOTAL_INCONSISTENT", "Totals don't reconcile — please rescan with Subtotal/Tax/Total clearly visible.");
       }
@@ -3819,6 +4244,7 @@ If a field is missing, use null.`;
           return sendError(res, 400, "ORDER_NUMBER_SOURCE_INVALID", "No valid order number found under Nashville");
         }
         const failureReason = keyFieldsTampered ? "KEY_FIELDS_TAMPERED" : "KEY_FIELDS_INVALID";
+        noteScanLog(res, { tampered: keyFieldsTampered === true, detail: describeKeyFieldProblem(data) });
         await logFailureAndCheckLockout(uid, failureReason, db, ipAddress);
         const msg = tamperingReason && typeof tamperingReason === 'string' && tamperingReason.trim().length > 0
           ? `Receipt invalid - ${tamperingReason}`
@@ -4271,19 +4697,91 @@ If a field is missing, use null.`;
       });
     } catch (err) {
       logger.error('❌ Error processing submit-receipt:', err);
-      // Try to log failure if we have a user ID and db is available
-      if (uid && typeof db !== 'undefined') {
-        try {
-          await logFailureAndCheckLockout(uid, "SERVER_ERROR", db, ipAddress);
-        } catch (logErr) {
-          logger.error('Failed to log receipt scan attempt:', logErr);
-        }
-      }
-      return sendError(res, 500, "SERVER_ERROR", err.message || "Server error");
+      // Our own failures (AI service down, timeouts) must not count toward the customer's lockout.
+      noteScanLog(res, { detail: `Unexpected error: ${String((err && err.message) || err).slice(0, 300)}` });
+      return sendError(res, 500, "SERVER_ERROR", "Server error - please try again");
     } finally {
       if (req.file && req.file.path) {
+        await keepRejectedScanPhoto(res, req.file.path);
         await fsPromises.unlink(req.file.path).catch(() => {});
       }
+    }
+  });
+
+  // Scan failures that never reach /submit-receipt (no connection, timed out) are reported
+  // by the phone. Only newer app versions send these.
+  const phoneScanReportLimiter = createRateLimiter({
+    keyFn: (req) => req.auth?.uid,
+    windowMs: 60_000,
+    max: 30,
+    errorCode: 'RATE_LIMITED'
+  });
+
+  app.post('/receipt-scan-logs/phone-report', requireFirebaseAuth, phoneScanReportLimiter, async (req, res) => {
+    try {
+      const uid = req.auth.uid;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const attemptId = parseScanAttemptId(body.attemptId);
+      const reasonKey = typeof body.reason === 'string' && Object.prototype.hasOwnProperty.call(PHONE_SCAN_REPORT_REASONS, body.reason)
+        ? PHONE_SCAN_REPORT_REASONS[body.reason]
+        : null;
+      if (!attemptId || !reasonKey) {
+        return sendError(res, 400, "INVALID_SCAN_REPORT", "Invalid scan report");
+      }
+
+      // A report can be sent well after the attempt (it waits for a connection).
+      const now = Date.now();
+      const occurredAt = typeof body.occurredAt === 'number' &&
+        body.occurredAt <= now + 5 * 60 * 1000 &&
+        body.occurredAt >= now - 30 * 24 * 60 * 60 * 1000
+        ? body.occurredAt
+        : now;
+
+      const db = admin.firestore();
+      const ref = db.collection(RECEIPT_SCAN_LOGS_COLLECTION).doc(attemptId);
+      const phoneReport = {
+        reasonKey,
+        occurredAt: admin.firestore.Timestamp.fromMillis(occurredAt),
+        reportedAt: admin.firestore.FieldValue.serverTimestamp()
+      };
+
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) {
+          // The server never saw this attempt: the phone's report is the whole entry.
+          tx.set(ref, {
+            createdAt: admin.firestore.Timestamp.fromMillis(occurredAt),
+            source: 'phone',
+            status: 'not_accepted',
+            reasonKey,
+            reasonGroup: receiptScanReasonInfo(reasonKey).group,
+            errorCode: null,
+            customerMessage: null,
+            detail: null,
+            parsed: null,
+            pointsAwarded: null,
+            receiptId: null,
+            userId: uid,
+            userDeleted: false,
+            scannerVersion: parseScannerVersion(body.scannerVersion),
+            appVersion: parseAppVersion(body.appVersion),
+            topOfReceiptRead: parseTopOfReceiptRead(body.topOfReceiptRead),
+            httpStatus: null,
+            durationMs: null,
+            phoneReport
+          });
+          return;
+        }
+        // The server did see it: its result stays the outcome, the report becomes a note.
+        // Entries of other accounts (or of a deleted account) are left alone.
+        if ((snap.data() || {}).userId !== uid) return;
+        tx.update(ref, { phoneReport });
+      });
+
+      return res.json({ success: true });
+    } catch (err) {
+      logger.error('❌ Error saving phone scan report:', err);
+      return sendError(res, 500, "SERVER_ERROR", "Could not save scan report");
     }
   });
 
@@ -7931,6 +8429,15 @@ IMPORTANT:
         logger.info(`✅ Anonymized ${batchCount} documents`);
       }
 
+      // Receipt scanner logs: keep the attempts, remove the user (and any rejected photo) from them.
+      // A failure here must not stop the archive; the admin log de-identifies entries of removed accounts as well.
+      try {
+        const scanLogCount = await anonymizeReceiptScanLogsForUser(db, uid);
+        if (scanLogCount > 0) logger.info(`✅ De-identified ${scanLogCount} receiptScanLogs`);
+      } catch (scanLogErr) {
+        logger.error('❌ Failed to de-identify receiptScanLogs (continuing archive):', scanLogErr);
+      }
+
       // Delete points transactions
       const pointsSnap = await db.collection('pointsTransactions').where('userId', '==', uid).get();
       if (!pointsSnap.empty) {
@@ -8095,6 +8602,12 @@ IMPORTANT:
         } catch (authErr) {
           logger.info(`ℹ️ Auth user may already be deleted: ${authErr.message}`);
         }
+        // Receipt scanner logs: attempts made before the user record went missing lose the account too.
+        try {
+          await anonymizeReceiptScanLogsForUser(db, uid);
+        } catch (scanLogErr) {
+          logger.error('❌ Failed to de-identify receipt scan logs (non-blocking):', scanLogErr);
+        }
         return res.json({ success: true, message: 'Account already deleted or cleanup completed' });
       }
       const userData = userDoc.data();
@@ -8224,6 +8737,15 @@ IMPORTANT:
       if (batchCount > 0) {
         await batch.commit();
         logger.info(`✅ Anonymized documents (receipts: ${receiptsSnap.size}, redeemedRewards: ${redeemedSnap.size}, giftedRewardClaims: ${giftedClaimsSnap.size}, posts: ${postsSnap.size}, suspiciousFlags: ${suspiciousFlagsSnap.size})`);
+      }
+
+      // Receipt scanner logs: keep the attempts, remove the user (and any rejected photo) from them.
+      // A failure here must not stop the deletion; the admin log de-identifies entries of removed accounts as well.
+      try {
+        const scanLogCount = await anonymizeReceiptScanLogsForUser(db, uid);
+        if (scanLogCount > 0) logger.info(`✅ De-identified ${scanLogCount} receiptScanLogs`);
+      } catch (scanLogErr) {
+        logger.error('❌ Failed to de-identify receiptScanLogs (continuing deletion):', scanLogErr);
       }
 
       // ========== PHASE 2: DELETION ==========
@@ -11052,6 +11574,361 @@ IMPORTANT:
     } catch (error) {
       logger.error('❌ Error deleting admin receipt:', error);
       res.status(500).json({ error: 'Failed to delete receipt for admin' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Admin Receipt Scanner Logs (every scan attempt, accepted or not, with the reason)
+  // ---------------------------------------------------------------------------
+
+  // Names and phone numbers are not stored in the log; they are looked up when an admin reads it.
+  async function loadDocsById(db, collectionName, ids) {
+    const found = new Map();
+    const idList = Array.from(new Set(ids.filter(Boolean)));
+    for (let i = 0; i < idList.length; i += 30) {
+      const refs = idList.slice(i, i + 30).map((id) => db.collection(collectionName).doc(id));
+      const docs = await db.getAll(...refs);
+      for (const doc of docs) {
+        if (doc.exists) found.set(doc.id, doc.data() || {});
+      }
+    }
+    return found;
+  }
+
+  function receiptScanLogUserName(user) {
+    if (!user) return null;
+    const first = typeof user.firstName === 'string' ? user.firstName.trim() : '';
+    const last = typeof user.lastName === 'string' ? user.lastName.trim() : '';
+    if (first) return last ? `${first} ${last.charAt(0).toUpperCase()}.` : first;
+    return typeof user.name === 'string' && user.name.trim() ? user.name.trim() : null;
+  }
+
+  function receiptScanLogPhoneNote(data) {
+    const report = data.phoneReport;
+    if (!report || data.source === 'phone') return null;
+    const label = receiptScanReasonInfo(report.reasonKey).label;
+    if (data.status === 'accepted') {
+      return report.reasonKey === 'PHONE_TIMED_OUT'
+        ? 'The phone stopped waiting after 45 seconds. Points were still awarded.'
+        : `The phone reported "${label}" for this attempt. Points were still awarded.`;
+    }
+    return `The phone reported "${label}" and did not show the customer this answer.`;
+  }
+
+  // `usersById` holds the accounts that still exist; `receiptsById` the receipts of accepted attempts.
+  function serializeReceiptScanLog(doc, usersById, receiptsById) {
+    const data = doc.data() || {};
+    const now = Date.now();
+    const accepted = data.status === 'accepted';
+    const reasonKey = accepted ? null : (data.reasonKey || 'SERVER_ERROR');
+    const reason = accepted ? null : receiptScanReasonInfo(reasonKey);
+    const reasonGroup = accepted ? null : (data.reasonGroup || reason.group);
+    const parsed = data.parsed && typeof data.parsed === 'object' ? data.parsed : {};
+
+    const user = data.userId ? usersById.get(data.userId) : null;
+    const userDeleted = data.userDeleted === true || !user;
+
+    let hasPhoto = false;
+    if (accepted) {
+      const receipt = data.receiptId ? receiptsById.get(data.receiptId) : null;
+      hasPhoto = !!(receipt && receipt.imageStoragePath && receipt.imageExpiresAt && receipt.imageExpiresAt.toMillis() > now);
+    } else {
+      hasPhoto = !!(data.imageStoragePath && data.imageExpiresAt && data.imageExpiresAt.toMillis() > now);
+    }
+
+    return {
+      id: doc.id,
+      timestamp: data.createdAt && data.createdAt.toDate ? data.createdAt.toDate().toISOString() : null,
+      source: data.source === 'phone' ? 'phone' : 'server',
+      status: accepted ? 'accepted' : 'not_accepted',
+      reasonKey,
+      reasonLabel: reason ? reason.label : null,
+      reasonGroup,
+      reasonGroupLabel: reasonGroup ? (RECEIPT_SCAN_REASON_GROUP_LABELS[reasonGroup] || 'Technical') : null,
+      errorCode: data.errorCode || null,
+      customerMessage: data.customerMessage || null,
+      detail: data.detail || null,
+      orderNumber: parsed.orderNumber || null,
+      orderDate: parsed.orderDate || null,
+      orderTime: parsed.orderTime || null,
+      orderTotal: typeof parsed.orderTotal === 'number' ? parsed.orderTotal : null,
+      pointsAwarded: typeof data.pointsAwarded === 'number' ? data.pointsAwarded : null,
+      receiptId: data.receiptId || null,
+      userDeleted,
+      userName: userDeleted ? 'Deleted User' : receiptScanLogUserName(user),
+      userPhone: userDeleted ? null : (user.phone || null),
+      scannerVersion: data.scannerVersion || 'unknown',
+      appVersion: data.appVersion || null,
+      topOfReceiptRead: typeof data.topOfReceiptRead === 'boolean' ? data.topOfReceiptRead : null,
+      durationMs: typeof data.durationMs === 'number' ? data.durationMs : null,
+      hasPhoto,
+      phoneNote: receiptScanLogPhoneNote(data)
+    };
+  }
+
+  // Accounts removed by a path that does not go through the deletion endpoints (for example
+  // the orphaned-accounts cleanup) are caught here: their entries are de-identified as well.
+  function anonymizeLogsOfMissingUsers(db, docs, usersById) {
+    const missing = new Set();
+    for (const doc of docs) {
+      const userId = doc.get('userId');
+      if (userId && !usersById.has(userId)) missing.add(userId);
+    }
+    for (const userId of missing) {
+      anonymizeReceiptScanLogsForUser(db, userId).catch((err) => {
+        logger.error('❌ Failed to de-identify receipt scan logs of a removed account (non-blocking):', err);
+      });
+    }
+  }
+
+  function isMissingIndexError(err) {
+    return !!err && (err.code === 9 || err.code === 'failed-precondition' || /requires an index/i.test(String(err.message || '')));
+  }
+
+  /**
+   * GET /admin/receipt-scan-logs?limit&startAfter&status&group&reason
+   *
+   * Newest first. At most one filter applies: reason, else group, else status.
+   * Response: { logs, nextPageToken } with the same cursor format as GET /admin/receipts.
+   */
+  app.get('/admin/receipt-scan-logs', async (req, res) => {
+    try {
+      const adminContext = await requireAdmin(req, res);
+      if (!adminContext) return;
+
+      const db = admin.firestore();
+      const pageSize = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
+
+      const reason = typeof req.query.reason === 'string' && /^[A-Z0-9_]{1,60}$/.test(req.query.reason) ? req.query.reason : null;
+      const group = typeof req.query.group === 'string' && Object.prototype.hasOwnProperty.call(RECEIPT_SCAN_REASON_GROUP_LABELS, req.query.group)
+        ? req.query.group
+        : null;
+      const status = req.query.status === 'accepted' || req.query.status === 'not_accepted' ? req.query.status : null;
+
+      let query = db.collection(RECEIPT_SCAN_LOGS_COLLECTION);
+      if (reason) query = query.where('reasonKey', '==', reason);
+      else if (group) query = query.where('reasonGroup', '==', group);
+      else if (status) query = query.where('status', '==', status);
+      query = query
+        .orderBy('createdAt', 'desc')
+        .orderBy(admin.firestore.FieldPath.documentId(), 'desc')
+        .limit(pageSize);
+
+      // Cursor: "createdAtISO|docId"
+      if (typeof req.query.startAfter === 'string' && req.query.startAfter) {
+        const separator = req.query.startAfter.lastIndexOf('|');
+        const cursorDate = new Date(req.query.startAfter.slice(0, separator));
+        const cursorId = req.query.startAfter.slice(separator + 1);
+        if (separator <= 0 || Number.isNaN(cursorDate.getTime()) || !/^[A-Za-z0-9-]{1,64}$/.test(cursorId)) {
+          return res.status(400).json({ error: 'Invalid page cursor' });
+        }
+        query = query.startAfter(admin.firestore.Timestamp.fromDate(cursorDate), cursorId);
+      }
+
+      let snapshot;
+      try {
+        snapshot = await query.get();
+      } catch (queryError) {
+        if (isMissingIndexError(queryError)) {
+          logger.error('❌ Receipt scan logs filter needs a Firestore index (deploy firestore.indexes.json):', queryError.message);
+          return res.status(503).json({ error: 'This filter is not ready yet. Its database index has not been deployed or is still building.' });
+        }
+        throw queryError;
+      }
+
+      const [usersById, receiptsById] = await Promise.all([
+        loadDocsById(db, 'users', snapshot.docs.map((doc) => doc.get('userId'))),
+        // Only receipts that can still have a photo need to be looked at.
+        loadDocsById(db, 'receipts', snapshot.docs
+          .filter((doc) => doc.get('status') === 'accepted' && doc.get('createdAt') &&
+            Date.now() - doc.get('createdAt').toMillis() < RECEIPT_SCAN_LOG_PHOTO_HOURS * 60 * 60 * 1000)
+          .map((doc) => doc.get('receiptId')))
+      ]);
+
+      const logs = snapshot.docs.map((doc) => serializeReceiptScanLog(doc, usersById, receiptsById));
+      anonymizeLogsOfMissingUsers(db, snapshot.docs, usersById);
+      cleanUpReceiptScanLogs(db);
+
+      const lastDoc = snapshot.docs.length === pageSize ? snapshot.docs[snapshot.docs.length - 1] : null;
+      const nextPageToken = lastDoc && lastDoc.get('createdAt')
+        ? `${lastDoc.get('createdAt').toDate().toISOString()}|${lastDoc.id}`
+        : null;
+
+      res.json({ logs, nextPageToken });
+    } catch (error) {
+      logger.error('❌ Error listing receipt scan logs:', error);
+      res.status(500).json({ error: 'Failed to load receipt scanner logs' });
+    }
+  });
+
+  const RECEIPT_SCAN_SUMMARY_RANGES = { today: 0, '7d': 6, '30d': 29 }; // extra days before today
+  const RECEIPT_SCAN_SUMMARY_MAX_DOCS = 20000;
+  const RECEIPT_SCANNER_LABELS = { v2: 'Scanner v2', original: 'Original scanner', unknown: 'Older app version' };
+  const receiptScanSummaryCache = new Map(); // range -> { at, data }
+
+  /**
+   * GET /admin/receipt-scan-logs/summary?range=today|7d|30d
+   *
+   * Acceptance rate, counts, top reasons an attempt was not accepted, and a split by scanner.
+   * Days follow the restaurant's time zone, like /admin/stats.
+   */
+  app.get('/admin/receipt-scan-logs/summary', async (req, res) => {
+    try {
+      const adminContext = await requireAdmin(req, res);
+      if (!adminContext) return;
+
+      const range = typeof req.query.range === 'string' && Object.prototype.hasOwnProperty.call(RECEIPT_SCAN_SUMMARY_RANGES, req.query.range)
+        ? req.query.range
+        : 'today';
+
+      const cached = receiptScanSummaryCache.get(range);
+      if (cached && Date.now() - cached.at < 60 * 1000) {
+        return res.json(cached.data);
+      }
+
+      const db = admin.firestore();
+      const statsTimezone = process.env.STATS_TIMEZONE || 'America/Chicago';
+      const rangeStart = DateTime.now().setZone(statsTimezone).startOf('day')
+        .minus({ days: RECEIPT_SCAN_SUMMARY_RANGES[range] })
+        .toJSDate();
+
+      const snapshot = await db.collection(RECEIPT_SCAN_LOGS_COLLECTION)
+        .where('createdAt', '>=', admin.firestore.Timestamp.fromDate(rangeStart))
+        .orderBy('createdAt', 'desc')
+        .select('status', 'reasonKey', 'reasonGroup', 'scannerVersion')
+        .limit(RECEIPT_SCAN_SUMMARY_MAX_DOCS)
+        .get();
+
+      let accepted = 0;
+      const reasonCounts = new Map();
+      const scannerCounts = new Map();
+      for (const doc of snapshot.docs) {
+        const isAccepted = doc.get('status') === 'accepted';
+        if (isAccepted) {
+          accepted++;
+        } else {
+          const reasonKey = doc.get('reasonKey') || 'SERVER_ERROR';
+          const entry = reasonCounts.get(reasonKey) || { count: 0, group: doc.get('reasonGroup') || null };
+          entry.count++;
+          reasonCounts.set(reasonKey, entry);
+        }
+        const scannerVersion = doc.get('scannerVersion') || 'unknown';
+        const scanner = scannerCounts.get(scannerVersion) || { total: 0, accepted: 0 };
+        scanner.total++;
+        if (isAccepted) scanner.accepted++;
+        scannerCounts.set(scannerVersion, scanner);
+      }
+
+      const total = snapshot.size;
+      const rate = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : null);
+
+      const data = {
+        range,
+        total,
+        accepted,
+        notAccepted: total - accepted,
+        acceptanceRate: rate(accepted, total),
+        topReasons: Array.from(reasonCounts.entries())
+          .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
+          .slice(0, 5)
+          .map(([reasonKey, entry]) => {
+            const info = receiptScanReasonInfo(reasonKey);
+            const reasonGroup = entry.group || info.group;
+            return {
+              reasonKey,
+              reasonLabel: info.label,
+              reasonGroup,
+              reasonGroupLabel: RECEIPT_SCAN_REASON_GROUP_LABELS[reasonGroup] || 'Technical',
+              count: entry.count
+            };
+          }),
+        scanners: ['v2', 'original', 'unknown']
+          .filter((version) => scannerCounts.has(version))
+          .map((version) => {
+            const scanner = scannerCounts.get(version);
+            return {
+              scannerVersion: version,
+              label: RECEIPT_SCANNER_LABELS[version],
+              total: scanner.total,
+              accepted: scanner.accepted,
+              acceptanceRate: rate(scanner.accepted, scanner.total)
+            };
+          }),
+        // True when the range holds more attempts than were counted.
+        truncated: total >= RECEIPT_SCAN_SUMMARY_MAX_DOCS
+      };
+
+      receiptScanSummaryCache.set(range, { at: Date.now(), data });
+      res.json(data);
+    } catch (error) {
+      logger.error('❌ Error building receipt scan log summary:', error);
+      res.status(500).json({ error: 'Failed to load receipt scanner summary' });
+    }
+  });
+
+  /**
+   * GET /admin/receipt-scan-logs/:id
+   *
+   * One attempt in full, plus a 15-minute link to its photo while the photo exists.
+   * photoState: 'available' | 'expired' | 'removed' (with a deleted account) | 'none' (never kept)
+   */
+  app.get('/admin/receipt-scan-logs/:id', async (req, res) => {
+    try {
+      const adminContext = await requireAdmin(req, res);
+      if (!adminContext) return;
+
+      const db = admin.firestore();
+      const logId = req.params.id;
+      if (!/^[A-Za-z0-9-]{1,64}$/.test(logId)) {
+        return res.status(404).json({ error: 'Scan attempt not found' });
+      }
+
+      const logDoc = await db.collection(RECEIPT_SCAN_LOGS_COLLECTION).doc(logId).get();
+      if (!logDoc.exists) {
+        return res.status(404).json({ error: 'Scan attempt not found' });
+      }
+      const data = logDoc.data() || {};
+
+      const [usersById, receiptsById] = await Promise.all([
+        loadDocsById(db, 'users', [data.userId]),
+        loadDocsById(db, 'receipts', [data.status === 'accepted' ? data.receiptId : null])
+      ]);
+      anonymizeLogsOfMissingUsers(db, [logDoc], usersById);
+
+      // An accepted attempt's photo is the one already kept on its receipt.
+      const receipt = data.status === 'accepted' && data.receiptId ? receiptsById.get(data.receiptId) : null;
+      const photoSource = data.status === 'accepted' ? (receipt || {}) : data;
+      const photoExpiresAt = photoSource.imageExpiresAt ? photoSource.imageExpiresAt.toMillis() : null;
+
+      let photoState = 'none';
+      let imageUrl = null;
+      if (photoSource.imageStoragePath && photoExpiresAt && photoExpiresAt > Date.now()) {
+        photoState = 'available';
+        try {
+          const [signedUrl] = await admin.storage().bucket(RECEIPT_SCAN_LOG_BUCKET).file(photoSource.imageStoragePath).getSignedUrl({
+            action: 'read',
+            expires: Date.now() + 15 * 60 * 1000
+          });
+          imageUrl = signedUrl;
+        } catch (signErr) {
+          logger.warn('⚠️ Could not generate signed URL for scan attempt photo:', signErr.message || signErr);
+        }
+      } else if (data.photoRemoved === 'account_deleted') {
+        photoState = 'removed';
+      } else if (photoSource.imageStoragePath || photoExpiresAt || data.photoRemoved === 'expired') {
+        photoState = 'expired';
+      }
+
+      res.json({
+        ...serializeReceiptScanLog(logDoc, usersById, receiptsById),
+        hasPhoto: photoState === 'available',
+        photoState,
+        imageUrl,
+        receiptExists: !!receipt
+      });
+    } catch (error) {
+      logger.error('❌ Error fetching receipt scan log detail:', error);
+      res.status(500).json({ error: 'Failed to load scan attempt' });
     }
   });
 

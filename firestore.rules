@@ -255,6 +255,11 @@ service cloud.firestore {
     match /receiptScanAttempts/{attemptId} {
       allow read, write: if false;  // Server-only
     }
+    // Receipt scanner logs collection - server-only; admins read it through the backend
+    match /receiptScanLogs/{logId} {
+      allow read, write: if false;  // Server-only
+    }
+
 
     // Daily receipt counters collection - server-only for daily scan caps
     match /receiptDailyCounters/{docId} {
