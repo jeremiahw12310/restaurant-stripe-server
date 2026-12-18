@@ -3269,6 +3269,17 @@ if (!process.env.OPENAI_API_KEY) {
     return anonymizeReceiptScanLogs(db, snap.docs);
   }
 
+  async function deleteReservationsForUser(db, uid) {
+    if (!uid) return 0;
+    const snap = await db.collection('reservations').where('userId', '==', uid).get();
+    for (let i = 0; i < snap.docs.length; i += 450) {
+      const batch = db.batch();
+      snap.docs.slice(i, i + 450).forEach(doc => batch.delete(doc.ref));
+      await batch.commit();
+    }
+    return snap.size;
+  }
+
   app.post('/analyze-receipt', requireFirebaseAuth, receiptAnalyzePerUserLimiter, receiptAnalyzePerIpLimiter, upload.single('image'), async (req, res) => {
     try {
       logger.info('📥 Received receipt analysis request');
@@ -8479,6 +8490,13 @@ IMPORTANT:
         logger.info(`✅ Deleted ${Math.min(notifSnap.size, BATCH_LIMIT)} notifications`);
       }
 
+      try {
+        const reservationCount = await deleteReservationsForUser(db, uid);
+        if (reservationCount > 0) logger.info(`✅ Deleted ${reservationCount} reservations`);
+      } catch (reservationErr) {
+        logger.error('❌ Failed to delete reservations (continuing archive):', reservationErr);
+      }
+
       // Delete user subcollections (clientState, activity)
       const clientStateSnap = await db.collection('users').doc(uid).collection('clientState').get();
       const activitySnap = await db.collection('users').doc(uid).collection('activity').get();
@@ -8746,6 +8764,13 @@ IMPORTANT:
         if (scanLogCount > 0) logger.info(`✅ De-identified ${scanLogCount} receiptScanLogs`);
       } catch (scanLogErr) {
         logger.error('❌ Failed to de-identify receiptScanLogs (continuing deletion):', scanLogErr);
+      }
+
+      try {
+        const reservationCount = await deleteReservationsForUser(db, uid);
+        if (reservationCount > 0) logger.info(`✅ Deleted ${reservationCount} reservations`);
+      } catch (reservationErr) {
+        logger.error('❌ Failed to delete reservations (continuing deletion):', reservationErr);
       }
 
       // ========== PHASE 2: DELETION ==========

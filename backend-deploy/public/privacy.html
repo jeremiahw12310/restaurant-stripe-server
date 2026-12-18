@@ -103,30 +103,75 @@
     <div class="container">
       <header>
         <h1>Privacy Policy</h1>
-        <p class="subtitle">Last updated: January 2026</p>
-      </header><div class="card">
+        <p class="subtitle">Last updated: December 2026</p>
+      </header>
+
+      <div class="card">
+        <h2>Who We Are</h2>
+        <p>
+          This Privacy Policy explains how the Dumpling House Rewards mobile application (the "App") collects,
+          uses, and shares information. The App is operated by Jeremiah Wiseman and is provided
+          for the benefit of Dumpling House and its customers ("we", "us", or "our").
+        </p>
+        <p>
+          This policy applies to all versions of the App. Some features described below are only available in certain
+          versions of the App; where a feature is not available in your version, we do not collect the related information.
+        </p>
+        <p>
+          By using the App, you agree to the practices described in this Privacy Policy and our
+          <a href="/terms.html">Terms of Service</a>.
+        </p>
+      </div>
+
+      <div class="card">
         <h2>Information We Collect</h2>
         <p>When you use the App, we may collect:</p>
         <ul>
           <li><strong>Account Information:</strong> Your name, phone number, birthday, and account creation date.</li>
           <li><strong>Profile Information:</strong> Avatar customization and (if you choose) a profile photo.</li>
-          <li><strong>Loyalty & Rewards Data:</strong> Points earned/spent, rewards redeemed, and points history.</li>
+          <li>
+            <strong>Virtual Rewards Card:</strong> The card color you choose and, if you choose to draw one, your signature. Your signature
+            is saved as an image and shown only on your rewards card in the App.
+          </li>
+          <li><strong>Loyalty & Rewards Data:</strong> Points earned/spent, rewards redeemed, rewards gifted to you by the restaurant, and points history.</li>
           <li><strong>Referral Data:</strong> Referral codes and referral connections (who referred whom) used to award bonus points.</li>
           <li>
-            <strong>Receipt Scanning Data:</strong> Receipt images you submit are stored temporarily for up to 48 hours for quality assurance
+            <strong>Reservation Data:</strong> If you request a table, the name, phone number, optional email address, date, time, party size,
+            and any special requests you enter, along with the reservation's status.
+          </li>
+          <li>
+            <strong>Receipt Scanning Data:</strong> When you scan a receipt, the App first reads the receipt on your device to help you line up
+            the photo. The receipt image is then sent to our servers, where it is stored temporarily for up to 48 hours for quality assurance
             and customer support, then automatically deleted. We also retain receipt details extracted from those images (such as order
             number, total, purchase date/time) and validation results (for example, duplicate/tampering checks) as part of our records.
-            This includes scans that were not accepted: a record of each scan attempt and its result is kept for up to 90 days,
+            This includes scans that were not accepted: a record of each scan attempt and its result (including technical details such as
+            the App version and why a scan failed, for example a lost connection) is kept for up to 90 days,
             and is de-identified if you delete your account.
           </li>
           <li>
+            <strong>Voice and Chat (where available):</strong> In versions of the App that include the Dumpling Hero assistant, the messages you
+            send to it and, if you choose to speak instead of type, your voice. Speech is converted to text using Apple's speech recognition,
+            and microphone access is used only while you are talking to the assistant. We do not store recordings of your voice.
+          </li>
+          <li><strong>Preferences:</strong> Dietary/taste preferences you choose to share.</li>
+          <li>
             <strong>Device & Technical Data:</strong> Device information and identifiers (for example, device model, iOS version, and
-            a device identifier used for anti-fraud), and diagnostic/usage information.
+            a device identifier used for anti-fraud), and diagnostic/usage information such as error reports.
           </li>
           <li><strong>Network Data:</strong> IP address and related signals used to help protect the service and prevent fraud/abuse.</li>
-          <li><strong>Notification Data:</strong> Push notification token(s) and your notification preferences.</li>
-          <li><strong>Preferences:</strong> Dietary/taste preferences you choose to share.</li>
+          <li>
+            <strong>Security & Fraud Prevention Data:</strong> Records used to protect the rewards program, such as scan limits and temporary
+            lockouts, automated risk flags, and phone numbers that have been banned for abuse (stored in a hashed, non-readable form).
+          </li>
+          <li><strong>Notification Data:</strong> Push notification token(s), your notification preferences, and messages shown in the App's notification center.</li>
         </ul>
+        <p>
+          We do <strong>not</strong> collect your precise or approximate location. When you ask for directions, the App opens Apple Maps or
+          Google Maps with the restaurant's address; any location used for directions is handled by that maps app, not by us.
+        </p>
+        <p>
+          We do not collect payment card information. Online orders are placed through a third-party ordering provider (see below).
+        </p>
       </div>
 
       <div class="card">
@@ -134,10 +179,11 @@
         <p>We use your information to:</p>
         <ul>
           <li>Manage your loyalty rewards and points balance</li>
-          <li>Provide app features, including receipt scanning and reward redemptions</li>
+          <li>Provide app features, including receipt scanning, reward redemptions, gifted rewards, and referrals</li>
+          <li>Display your virtual rewards card with your name, points, and (optional) signature</li>
+          <li>Receive and manage table reservations, including sharing your reservation details with restaurant staff so they can prepare for your visit</li>
+          <li>Send account, rewards, and reservation notifications (for example, confirmations, cancellations, and reminders), if enabled</li>
           <li>Provide personalized recommendations and improve the App experience</li>
-          <li>Process reward redemptions</li>
-          <li>Send account and rewards-related notifications (if enabled)</li>
           <li>Detect, prevent, and investigate fraud, abuse, and security issues</li>
           <li>Maintain, debug, and improve our services</li>
         </ul>
@@ -147,20 +193,38 @@
         <h2>Third-Party Services</h2>
         <p>We use trusted third-party services to operate the App:</p>
         <ul>
-          <li><strong>Firebase (Google):</strong> For secure authentication and data storage</li>
+          <li><strong>Firebase (Google):</strong> For secure authentication, data storage, file storage, and push notifications.</li>
           <li>
-            <strong>OpenAI:</strong> For AI-powered features such as receipt analysis and other assistance. For example, when you submit a
-            receipt for scanning, your receipt image and related context may be processed to extract and validate receipt details.
+            <strong>OpenAI:</strong> For AI-powered features such as receipt analysis and, where available, the Dumpling Hero assistant and
+            personalized recommendations. For example, when you submit a receipt for scanning, your receipt image and related context may be
+            processed to extract and validate receipt details.
           </li>
+          <li><strong>Render:</strong> Hosts our servers.</li>
+          <li>
+            <strong>Sentry:</strong> Monitors our servers for errors and performance problems. Error reports may include technical details
+            about a request, such as your account identifier.
+          </li>
+          <li>
+            <strong>Apple:</strong> On-device text recognition (used while scanning a receipt) runs entirely on your device. Speech recognition
+            (where available) is provided by Apple and is subject to Apple's privacy policy.
+          </li>
+          <li>
+            <strong>KwickMenu:</strong> When you tap "Order Online", the App opens the restaurant's online ordering page, operated by KwickMenu.
+            Anything you enter there, including payment details, is collected by KwickMenu under its own terms and privacy policy, not by us.
+          </li>
+          <li><strong>Apple Maps / Google Maps:</strong> Opened only when you ask for directions to the restaurant.</li>
         </ul>
         <p>
           These providers have their own privacy practices. You can learn more here:
-          <a href="https://firebase.google.com/support/privacy" target="_blank" rel="noreferrer">Firebase Privacy</a> and
-          <a href="https://openai.com/policies/privacy-policy" target="_blank" rel="noreferrer">OpenAI Privacy Policy</a>.
+          <a href="https://firebase.google.com/support/privacy" target="_blank" rel="noreferrer">Firebase Privacy</a>,
+          <a href="https://openai.com/policies/privacy-policy" target="_blank" rel="noreferrer">OpenAI Privacy Policy</a>,
+          <a href="https://sentry.io/privacy/" target="_blank" rel="noreferrer">Sentry Privacy Policy</a>,
+          <a href="https://render.com/privacy" target="_blank" rel="noreferrer">Render Privacy Policy</a>, and
+          <a href="https://www.apple.com/legal/privacy/" target="_blank" rel="noreferrer">Apple Privacy Policy</a>.
         </p>
         <p>
-          We do not sell your personal information. We do not allow third parties to use your data for their own marketing or
-          advertising purposes based on your activity in the App.
+          We do not sell your personal information. We do not track you across other companies' apps or websites, and we do not allow third
+          parties to use your data for their own marketing or advertising purposes based on your activity in the App.
         </p>
       </div>
 
@@ -183,18 +247,34 @@
           We keep information for as long as necessary to provide the App and operate the loyalty program. If you request account
           deletion, we will delete or de-identify your information within a reasonable period, subject to limited exceptions.
         </p>
+        <ul>
+          <li>
+            <strong>Receipt photos</strong> that you submit when scanning a receipt are stored for no longer than 48 hours, then
+            automatically deleted. Only the extracted receipt details (order number, total, date, etc.) and related records are kept
+            for the loyalty program and fraud prevention.
+          </li>
+          <li><strong>Scan attempt records</strong> are kept for up to 90 days and are de-identified if you delete your account.</li>
+          <li>
+            <strong>Your profile photo, rewards card signature, reservations, points history, and notifications</strong> are deleted when you
+            delete your account.
+          </li>
+          <li>
+            <strong>Banned accounts:</strong> if an account is banned for abuse and then deleted, a summary of the account is kept for up to
+            24 hours for review, then deleted.
+          </li>
+          <li>
+            <strong>Abuse prevention:</strong> after an account is deleted, we keep a hashed (non-readable) form of its phone number, the
+            date it was deleted, and the device identifier used for anti-fraud, so we can detect accounts being repeatedly deleted and
+            re-created to claim sign-up or referral rewards.
+          </li>
+        </ul>
         <p>
-          <strong>Receipt photos</strong> that you submit when scanning a receipt are stored for no longer than 48 hours, then
-          automatically deleted. Only the extracted receipt details (order number, total, date, etc.) and related records are kept
-          for the loyalty program and fraud prevention.
-        </p>
-        <p>
-          For example, we may retain certain records for longer where necessary to comply with law, resolve disputes, enforce our
+          We may also retain certain records for longer where necessary to comply with law, resolve disputes, enforce our
           agreements, or help prevent fraud and abuse (such as receipt and transaction history used to investigate misuse).
         </p>
         <p>
-          Data is stored and processed using services (including Firebase and OpenAI) that operate in the United States and other
-          jurisdictions. By using the App, you consent to such transfer and processing.
+          Data is stored and processed using services (including Firebase, Render, Sentry, and OpenAI) that operate in the United States and
+          other jurisdictions. By using the App, you consent to such transfer and processing.
         </p>
       </div>
 
@@ -203,13 +283,16 @@
         <p>You have control over your data:</p>
         <ul>
           <li><strong>Access:</strong> View your information in the app at any time</li>
-          <li><strong>Update:</strong> Modify your preferences and dietary information</li>
-          <li><strong>Delete:</strong> Delete your account through the app’s “Delete Account” feature</li>
-          <li><strong>Notifications:</strong> Control notification preferences in the App settings</li>
+          <li><strong>Update:</strong> Modify your profile, preferences, dietary information, and rewards card (including redrawing your signature). To have your signature removed without deleting your account, contact us.</li>
+          <li><strong>Reservations:</strong> Cancel a reservation from the App</li>
+          <li><strong>Delete:</strong> Delete your account and associated data through the app’s “Delete Account” feature</li>
+          <li><strong>Notifications:</strong> Control notification preferences in the App settings or in iOS Settings</li>
+          <li><strong>Permissions:</strong> Camera, photo library, and (where available) microphone and speech recognition access can be turned off at any time in iOS Settings</li>
         </ul>
         <p>
-          Depending on where you live, you may have additional rights regarding your personal information. You can contact us to
-          request help.
+          Depending on where you live (for example, California, Tennessee, or other U.S. states with privacy laws), you may have additional
+          rights, such as the right to request a copy of your personal information or to correct or delete it. To make a request, email us
+          at the address below. We will not discriminate against you for exercising these rights.
         </p>
       </div>
 
@@ -217,19 +300,15 @@
         <h2>Children’s Privacy</h2>
         <p>
           The App is intended for users who are <strong>18 years of age or older</strong>. We do not knowingly collect personal
-          information from anyone under 18. If you believe a minor has provided us information, please contact us.
+          information from anyone under 18. If you believe a minor has provided us information, please contact us and we will delete it.
         </p>
       </div>
 
       <div class="card">
-        <h2>Who We Are</h2>
+        <h2>Changes to This Policy</h2>
         <p>
-          This Privacy Policy explains how the Dumpling House Rewards mobile application (the "App") collects,
-          uses, and shares information. The App is operated by Jeremiah Wiseman and is provided
-          for the benefit of Dumpling House and its customers ("we", "us", or "our").
-        </p>
-        <p>
-          By using the App, you agree to the practices described in this Privacy Policy.
+          We may update this Privacy Policy from time to time. When we make material changes, we will update the "Last updated" date
+          above and notify you in the App. Continued use of the App after an update means you accept the updated policy.
         </p>
       </div>
 
